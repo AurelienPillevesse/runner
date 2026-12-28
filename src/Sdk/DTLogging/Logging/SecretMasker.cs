@@ -32,6 +32,8 @@ namespace GitHub.DistributedTask.Logging
                 m_regexSecrets = new HashSet<RegexSecret>(copy.m_regexSecrets);
                 m_valueEncoders = new HashSet<ValueEncoder>(copy.m_valueEncoders);
                 m_valueSecrets = new HashSet<ValueSecret>(copy.m_valueSecrets);
+                m_valueSecretsSnapshot = copy.m_valueSecretsSnapshot;
+                m_regexSecretsSnapshot = copy.m_regexSecretsSnapshot;
             }
             finally
             {
@@ -60,6 +62,7 @@ namespace GitHub.DistributedTask.Logging
 
                 // Add the value.
                 m_regexSecrets.Add(new RegexSecret(pattern));
+                m_regexSecretsSnapshot = m_regexSecrets.ToArray();
             }
             finally
             {
@@ -129,6 +132,7 @@ namespace GitHub.DistributedTask.Logging
                 {
                     m_valueSecrets.Add(valueSecret);
                 }
+                m_valueSecretsSnapshot = m_valueSecrets.ToArray();
             }
             finally
             {
@@ -195,6 +199,7 @@ namespace GitHub.DistributedTask.Logging
                 {
                     m_valueSecrets.Add(encodedSecret);
                 }
+                m_valueSecretsSnapshot = m_valueSecrets.ToArray();
             }
             finally
             {
@@ -220,7 +225,7 @@ namespace GitHub.DistributedTask.Logging
                 return String.Empty;
             }
 
-            var secretPositions = new List<ReplacementPosition>();
+            List<ReplacementPosition> secretPositions = null;
 
             // Read section.
             try
@@ -228,14 +233,39 @@ namespace GitHub.DistributedTask.Logging
                 m_lock.EnterReadLock();
 
                 // Get indexes and lengths of all substrings that will be replaced.
-                foreach (RegexSecret regexSecret in m_regexSecrets)
+                // The list is allocated lazily: most log lines contain no
+                // secret, and the previous implementation allocated a list
+                // plus one iterator state machine per secret on every call.
+                foreach (RegexSecret regexSecret in m_regexSecretsSnapshot)
                 {
-                    secretPositions.AddRange(regexSecret.GetPositions(input));
+                    foreach (ReplacementPosition position in regexSecret.GetPositions(input))
+                    {
+                        secretPositions ??= new List<ReplacementPosition>();
+                        secretPositions.Add(position);
+                    }
                 }
 
-                foreach (ValueSecret valueSecret in m_valueSecrets)
+                foreach (ValueSecret valueSecret in m_valueSecretsSnapshot)
                 {
-                    secretPositions.AddRange(valueSecret.GetPositions(input));
+                    String value = valueSecret.m_value;
+                    if (value.Length > input.Length)
+                    {
+                        continue;
+                    }
+
+                    Int32 searchIndex = 0;
+                    while (searchIndex <= input.Length - value.Length)
+                    {
+                        searchIndex = input.IndexOf(value, searchIndex, StringComparison.Ordinal);
+                        if (searchIndex < 0)
+                        {
+                            break;
+                        }
+
+                        secretPositions ??= new List<ReplacementPosition>();
+                        secretPositions.Add(new ReplacementPosition(searchIndex, value.Length));
+                        ++searchIndex;
+                    }
                 }
             }
             finally
@@ -247,7 +277,7 @@ namespace GitHub.DistributedTask.Logging
             }
 
             // Short-circuit if nothing to replace.
-            if (secretPositions.Count == 0)
+            if (secretPositions == null)
             {
                 return input;
             }
@@ -300,6 +330,11 @@ namespace GitHub.DistributedTask.Logging
         private readonly HashSet<RegexSecret> m_regexSecrets;
         private readonly HashSet<ValueEncoder> m_valueEncoders;
         private readonly HashSet<ValueSecret> m_valueSecrets;
+        // Snapshots rebuilt under the write lock whenever secrets are added,
+        // so MaskSecrets can iterate arrays instead of hash sets and avoid
+        // iterator allocations on every log line.
+        private ValueSecret[] m_valueSecretsSnapshot = Array.Empty<ValueSecret>();
+        private RegexSecret[] m_regexSecretsSnapshot = Array.Empty<RegexSecret>();
         private ReaderWriterLockSlim m_lock = new ReaderWriterLockSlim(LockRecursionPolicy.NoRecursion);
     }
 }
